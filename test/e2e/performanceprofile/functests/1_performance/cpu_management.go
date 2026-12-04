@@ -28,6 +28,7 @@ import (
 
 	performancev2 "github.com/openshift/cluster-node-tuning-operator/pkg/apis/performanceprofile/v2"
 	"github.com/openshift/cluster-node-tuning-operator/pkg/performanceprofile/controller/performanceprofile/components"
+	"github.com/openshift/cluster-node-tuning-operator/pkg/performanceprofile/controller/performanceprofile/components/tuned"
 	"github.com/openshift/cluster-node-tuning-operator/pkg/performanceprofile/utils/schedstat"
 	manifestsutil "github.com/openshift/cluster-node-tuning-operator/pkg/util"
 	testutils "github.com/openshift/cluster-node-tuning-operator/test/e2e/performanceprofile/functests/utils"
@@ -52,6 +53,32 @@ var profile *performancev2.PerformanceProfile
 
 const restartCooldownTime = 1 * time.Minute
 const cgroupRoot string = "/sys/fs/cgroup"
+
+// perContainerPodReadyTimeout covers image pull and CPU-manager admission
+// before the per-container pod is ready
+const perContainerPodReadyTimeout = 10 * time.Minute
+
+// cpuManagerReconcileTimeout is how long the CPU manager and the CRI-O
+// high-performance hooks may take to publish or restore scheduling domains
+// and default_smp_affinity after a pod starts or stops
+const cpuManagerReconcileTimeout = 5 * time.Minute
+
+// cpuManagerReconcilePoll is the interval for those reconcile checks
+const cpuManagerReconcilePoll = 5 * time.Second
+
+// guaranteedMemoryRequest keeps the pod in Guaranteed QoS class.
+// The per-container tests do not mesure memory
+const guaranteedMemoryRequest = "100Mi"
+
+// fractionalCPURequest, CPU Manager does not grant exclusive cpuset for it, and CRI-O
+// skips high-performance hooks for partial cpu request, so a per-container annotation on that  container
+// is ignored
+const fractionalCPURequest = "500m"
+
+type containerConfig struct {
+	name string
+	cpus string
+}
 
 var _ = Describe("[rfe_id:27363][performance] CPU Management", Ordered, func() {
 	var (
@@ -719,6 +746,123 @@ var _ = Describe("[rfe_id:27363][performance] CPU Management", Ordered, func() {
 			}
 		})
 	})
+	Context("Per-Container CRI-O annotations", Label(string(label.Tier0)), func() {
+		var (
+			workerRTNode     *corev1.Node
+			profile          *performancev2.PerformanceProfile
+			runtimeClass     string
+			cpusPerContainer string
+		)
+		BeforeAll(func() {
+			workerRTNodes, err := nodes.GetByLabels(testutils.NodeSelectorLabels)
+			Expect(err).ToNot(HaveOccurred())
+			workerRTNodes, err = nodes.MatchingOptionalSelector(workerRTNodes)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(workerRTNodes).ToNot(BeEmpty())
+			workerRTNode = &workerRTNodes[0]
+
+			profile, err = profiles.GetByNodeLabels(testutils.NodeSelectorLabels)
+			Expect(err).ToNot(HaveOccurred(), "Unable to fetch latest profile, Err: %w", err)
+			isolated, err := cpuset.Parse(string(*profile.Spec.CPU.Isolated))
+			Expect(err).ToNot(HaveOccurred())
+
+			online, err := nodes.GetOnlineCPUsSet(context.Background(), workerRTNode)
+			Expect(err).ToNot(HaveOccurred(), "Unable to fetch Online cpus, Err: %w", err)
+			Expect(online.IsEmpty()).To(BeFalse())
+			onlineCPU := online.List()[0]
+			testlog.Infof("reading SMT level from online cpu %d on node %s", onlineCPU, workerRTNode.Name)
+
+			containerSMT, err := nodes.GetSMTLevel(context.TODO(), onlineCPU, workerRTNode)
+			Expect(err).ToNot(HaveOccurred(), "Unable to fetch SMT Level, err: %w", err)
+			Expect(containerSMT).To(BeNumerically(">", 0))
+
+			// One core per container. The request has to be a whole multiple of
+			// the SMT width so the CPU manager grants exclusive CPUs and CRI-O
+			// runs the high-performance hooks. Both containers must fit.
+			perContainer := containerSMT
+			testlog.Infof("per-container annotation setup: node=%s isolated=%s size=%d smt=%d perContainer=%d globalIRQDisable=%t",
+				workerRTNode.Name, isolated.String(), isolated.Size(), containerSMT, perContainer, tuned.IsIRQBalancingGloballyDisabled(profile))
+
+			if isolated.Size() <= perContainer*2 {
+				testlog.Infof("skipping per-container annotation tests: isolated CPUs %d, need %d", isolated.Size(), perContainer*2)
+				Skip(fmt.Sprintf("Insufficient isolated CPUs (%d) for two %d-CPU containers", isolated.Size(), perContainer))
+			}
+			runtimeClass = components.GetComponentName(profile.Name, components.ComponentNamePrefix)
+			cpusPerContainer = fmt.Sprintf("%d", perContainer)
+			testlog.Infof("using runtime class %s and per-container CPU request %s", runtimeClass, cpusPerContainer)
+		})
+
+		It("[test_id:89998] disables CPU load balancing for targeted container only", Label("foo"), func(ctx context.Context) {
+			annotations := map[string]string{
+				"cpu-load-balancing.crio.io/container-a": "disable",
+			}
+			cpusA, cpusB := deployAndGetCPUs(ctx, runtimeClass, workerRTNode, annotations, getter,
+				containerConfig{name: "container-a", cpus: cpusPerContainer},
+				containerConfig{name: "container-b", cpus: cpusPerContainer},
+			)
+			assertLoadBalancingDisabled(workerRTNode, cpusA, cpusB)
+		})
+
+		It("[test_id:89999] disables IRQ load balancing for targeted container only", Label("foo"), func(ctx context.Context) {
+			if tuned.IsIRQBalancingGloballyDisabled(profile) {
+				testlog.Infof("skipping IRQ per-container test on %s: GloballyDisableIrqLoadBalancing is set", workerRTNode.Name)
+				Skip("per-container IRQ load balancing cannot be observed when GloballyDisableIrqLoadBalancing removes every isolated CPU from default_smp_affinity")
+			}
+			annotations := map[string]string{
+				"irq-load-balancing.crio.io/container-a": "disable",
+			}
+			cpusA, cpusB := deployAndGetCPUs(ctx, runtimeClass, workerRTNode, annotations, getter,
+				containerConfig{name: "container-a", cpus: cpusPerContainer},
+				containerConfig{name: "container-b", cpus: cpusPerContainer},
+			)
+			assertIRQBalancingDisabled(ctx, workerRTNode, cpusA, cpusB)
+		})
+		It("[test_id:90000] Container-level annotation overrides pod-level annotation", Label("foo"), func(ctx context.Context) {
+			annotations := map[string]string{
+				"cpu-load-balancing.crio.io":             "disable",
+				"cpu-load-balancing.crio.io/container-b": "enable",
+			}
+			cpusA, cpusB := deployAndGetCPUs(ctx, runtimeClass, workerRTNode, annotations, getter,
+				containerConfig{name: "container-a", cpus: cpusPerContainer},
+				containerConfig{name: "container-b", cpus: cpusPerContainer},
+			)
+			assertLoadBalancingDisabled(workerRTNode, cpusA, cpusB)
+		})
+		It("[test_id:90002] ignores a per-container CPU load-balancing annotation on a fractional-CPU containe", Label("foo"), func(ctx context.Context) {
+			annotations := map[string]string{
+				"cpu-load-balancing.crio.io/container-b": "disable",
+			}
+			cpusA, cpusB := deployAndGetCPUs(ctx, runtimeClass, workerRTNode, annotations, getter,
+				containerConfig{name: "container-a", cpus: cpusPerContainer},
+				containerConfig{name: "container-b", cpus: fractionalCPURequest},
+			)
+			// container-b's cpuset is the shared pool, not a private CPU list
+			overlap := cpusA.Intersection(cpusB)
+			testlog.Infof("exclusive cpus %s, shared cpus %s, overlap %s", cpusA.String(), cpusB.String(), overlap.String())
+			Expect(overlap.IsEmpty()).To(BeTrue(), "exclusive CPUs %s overlap the shared cpuset %s", cpusA.String(), cpusB.String())
+			// Fractional-CPU container is not exclusive; annotation must be ignored.
+			// Nothing should be disabled; both containers stay load-balanced.
+			assertLoadBalancingDisabled(workerRTNode, cpuset.New(), cpusA)
+		})
+
+		It("[test_id:90003] applies multiple distinct per-container annotations in the same pod", Label("foo"), func(ctx context.Context) {
+			annotations := map[string]string{
+				"cpu-load-balancing.crio.io/container-a": "disable",
+				"irq-load-balancing.crio.io/container-b": "disable",
+			}
+			cpusA, cpusB := deployAndGetCPUs(ctx, runtimeClass, workerRTNode, annotations, getter,
+				containerConfig{name: "container-a", cpus: cpusPerContainer},
+				containerConfig{name: "container-b", cpus: cpusPerContainer},
+			)
+
+			assertLoadBalancingDisabled(workerRTNode, cpusA, cpusB)
+			if tuned.IsIRQBalancingGloballyDisabled(profile) {
+				testlog.Infof("skipping IRQ affinity check on %s: GloballyDisableIrqLoadBalancing already removes isolated CPUs from default_smp_affinity", workerRTNode.Name)
+				return
+			}
+			assertIRQBalancingDisabled(ctx, workerRTNode, cpusB, cpusA)
+		})
+	})
 	Context("Crio Annotations", Label(string(label.Tier0)), func() {
 		var testpod *corev1.Pod
 		var allTestpods map[types.UID]*corev1.Pod
@@ -825,7 +969,7 @@ var _ = Describe("[rfe_id:27363][performance] CPU Management", Ordered, func() {
 				By("Getting the CPU scheduling flags")
 				// After the testpod is started get the schedstat and check for cpus
 				// not participating in scheduling domains.
-				checkSchedulingDomains(targetNode, podCpus, func(cpuIDs cpuset.CPUSet) error {
+				checkSchedulingDomains(targetNode, func(cpuIDs cpuset.CPUSet) error {
 					if !podCpus.IsSubsetOf(cpuIDs) {
 						return fmt.Errorf("pod CPUs NOT entirely part of cpus with load balance disabled: %v vs %v", podCpus, cpuIDs)
 					}
@@ -921,7 +1065,7 @@ var _ = Describe("[rfe_id:27363][performance] CPU Management", Ordered, func() {
 			Expect(err).ToNot(HaveOccurred())
 
 			By("Getting cpuset configuration for guaranteed pod")
-			guaranteedPodCpuset, err := getPodCpusetConfiguration(ctx, guPod, getter)
+			guaranteedPodCpuset, err := getPodCpusetConfiguration(ctx, guPod, guPod.Spec.Containers[0].Name, getter)
 			Expect(err).ToNot(HaveOccurred())
 
 			By("Creating and starting burstable pod on the same node")
@@ -939,7 +1083,7 @@ var _ = Describe("[rfe_id:27363][performance] CPU Management", Ordered, func() {
 			Expect(err).ToNot(HaveOccurred())
 
 			By("Getting cpuset configuration for burstable pod")
-			burstablePodCpuset, err := getPodCpusetConfiguration(ctx, buPod, getter)
+			burstablePodCpuset, err := getPodCpusetConfiguration(ctx, buPod, buPod.Spec.Containers[0].Name, getter)
 			Expect(err).ToNot(HaveOccurred())
 
 			By("Verifying that guaranteed pod cpuset is not a subset of burstable pod cpuset")
@@ -1415,20 +1559,30 @@ func getPodCpus(testpod *corev1.Pod) (string, error) {
 	return cpus, err
 }
 
-// checkSchedulingDomains Check cpus are part of any scheduling domain
-func checkSchedulingDomains(workerRTNode *corev1.Node, podCpus cpuset.CPUSet, testFunc func(cpuset.CPUSet) error, timeout, polling time.Duration, errMsg string) {
+// checkSchedulingDomains polls until testFunc succeeds against set of cpus
+// that currently have load balancing disabled
+func checkSchedulingDomains(workerRTNode *corev1.Node, testFunc func(cpuset.CPUSet) error, timeout, polling time.Duration, errMsg string) {
 	Eventually(func() error {
-		cpusNotInSchedulingDomains, err := getCPUswithLoadBalanceDisabled(context.TODO(), workerRTNode)
-		Expect(err).ToNot(HaveOccurred())
-		testlog.Infof("cpus with load balancing disabled are: %v", cpusNotInSchedulingDomains)
-		Expect(err).ToNot(HaveOccurred(), "unable to fetch cpus with load balancing disabled from /proc/schedstat")
-		cpuIDList, err := schedstat.MakeCPUIDListFromCPUList(cpusNotInSchedulingDomains)
+		disabled, err := disabledCPUSet(context.Background(), workerRTNode)
 		if err != nil {
 			return err
 		}
-		cpuIDs := cpuset.New(cpuIDList...)
-		return testFunc(cpuIDs)
+		testlog.Infof("cpus with load balancing disabled are: %s", disabled.String())
+		return testFunc(disabled)
 	}).WithTimeout(timeout).WithPolling(polling).ShouldNot(HaveOccurred(), errMsg)
+}
+
+// disabledCPUSet returns the CPUS that are absent from every scheduling domain
+func disabledCPUSet(ctx context.Context, node *corev1.Node) (cpuset.CPUSet, error) {
+	names, err := getCPUswithLoadBalanceDisabled(ctx, node)
+	if err != nil {
+		return cpuset.CPUSet{}, fmt.Errorf("Unable to fetch CPUs with load balancing disabled: %w", err)
+	}
+	ids, err := schedstat.MakeCPUIDListFromCPUList(names)
+	if err != nil {
+		return cpuset.CPUSet{}, err
+	}
+	return cpuset.New(ids...), nil
 }
 
 // busyCpuImageEnv return busycpus image used for crio quota annotations test
@@ -1449,9 +1603,9 @@ func busyCpuImageEnv() string {
 }
 
 // getPodCpusetConfiguration gets the cpuset configuration for a pod
-func getPodCpusetConfiguration(ctx context.Context, pod *corev1.Pod, getter cgroup.ControllersGetter) (cpuset.CPUSet, error) {
+func getPodCpusetConfiguration(ctx context.Context, pod *corev1.Pod, containerName string, getter cgroup.ControllersGetter) (cpuset.CPUSet, error) {
 	cpusetCfg := &controller.CpuSet{}
-	err := getter.Container(ctx, pod, pod.Spec.Containers[0].Name, cpusetCfg)
+	err := getter.Container(ctx, pod, containerName, cpusetCfg)
 	if err != nil {
 		return cpuset.CPUSet{}, err
 	}
@@ -1554,4 +1708,171 @@ func expectedInfraPodAffinity(ctx context.Context, node *corev1.Node, reservedCP
 	}
 	testlog.Infof("Available CPUs from CPU manager: %s", availableCPUSet.String())
 	return availableCPUSet, nil
+}
+
+func newPerContainerTestPod(namespace, runtimeClass, nodeName string, annotations map[string]string, containers ...containerConfig) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "test-percontainer-",
+			Namespace:    namespace,
+			Annotations:  annotations,
+			Labels:       map[string]string{"name": "cpu-load-balance"},
+		},
+	}
+	mem := resource.MustParse(guaranteedMemoryRequest)
+	for _, c := range containers {
+		cpu := resource.MustParse(c.cpus)
+		pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{
+			Name:    c.name,
+			Image:   images.Test(),
+			Command: []string{"sleep", "inf"},
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: mem},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: cpu, corev1.ResourceMemory: mem},
+			},
+		})
+	}
+	pod.Spec.NodeName = nodeName
+	pod.Spec.NodeSelector = map[string]string{testutils.LabelHostname: nodeName}
+	pod.Spec.RuntimeClassName = &runtimeClass
+	return pod
+}
+
+// assertLoadBalancingDisabled verifies disaabledTarget CPUs  are absent from scheduling domains
+// while enabledTarget CPUS remain present
+func assertLoadBalancingDisabled(node *corev1.Node, disabledTarget, enabledTarget cpuset.CPUSet) {
+	testlog.Infof("expect load balancing disabled on %s and enabled on %s on node %s", disabledTarget.String(), enabledTarget.String(), node.Name)
+	checkSchedulingDomains(node, func(disabled cpuset.CPUSet) error {
+		if !disabledTarget.IsSubsetOf(disabled) {
+			testlog.Infof("cpus %s are not all in the load-balance-disabled set %s on node %s", disabledTarget.String(), disabled.String(), node.Name)
+			return fmt.Errorf("expected CPUs %s to have load balancing disabled, disabled set: %s", disabledTarget.String(), disabled.String())
+		}
+		overlap := enabledTarget.Intersection(disabled)
+		if overlap.IsEmpty() {
+			return nil
+		}
+		testlog.Infof("cpus %s were expected to stay load balanced but are disabled", overlap.String())
+		return fmt.Errorf("expected CPUs %s to remain load balanced, disabled set: %s", enabledTarget.String(), disabled.String())
+	}, cpuManagerReconcileTimeout, cpuManagerReconcilePoll, "per-container CPU load balancing state did not match expectation")
+}
+
+// assertIRQBalancingDisabled verifies disabledTarget CPUs are cleared from default_smp_affinity
+// while enabledTarget CPUs remain set.
+func assertIRQBalancingDisabled(ctx context.Context, node *corev1.Node, disabledTarget, enabledTarget cpuset.CPUSet) {
+	testlog.Infof("expect CPUs %s removed from default_smp_affinity and %s kept on node %s", disabledTarget.String(), enabledTarget.String(), node.Name)
+	Eventually(func() error {
+		affinity, err := nodes.GetDefaultSmpAffinitySet(ctx, node)
+		if err != nil {
+			return err
+		}
+		removed := disabledTarget.Intersection(affinity)
+		if !removed.IsEmpty() {
+			testlog.Infof("cpus %s still in default_smp_affinity %s", removed.String(), affinity.String())
+			return fmt.Errorf("expected CPUs %s removed from default_smp_affinity %s", disabledTarget.String(), affinity.String())
+		}
+		if enabledTarget.IsSubsetOf(affinity) {
+			return nil
+		}
+		testlog.Infof("cpus %s missing from default_smp_affinity %s", enabledTarget.String(), affinity.String())
+		return fmt.Errorf("expected CPUs %s present in default_smp_affinity %s", enabledTarget.String(), affinity.String())
+	}).WithTimeout(cpuManagerReconcileTimeout).WithPolling(cpuManagerReconcilePoll).Should(Succeed())
+}
+
+// deployAndGetCPUs creates a two-container pod pinned to node, waits until both
+// container cpusets are published, and returns those sets in containers order
+// Cleanup deletes the pod and polls until the CPU Manager and irqbalance have
+// restored the CPUs this pod used
+func deployAndGetCPUs(ctx context.Context,
+	runtimeClass string,
+	node *corev1.Node,
+	annotations map[string]string,
+	getter cgroup.ControllersGetter,
+	containers ...containerConfig,
+) (cpuset.CPUSet, cpuset.CPUSet) {
+	GinkgoHelper()
+	var cpusA, cpusB cpuset.CPUSet
+	Expect(node).ToNot(BeNil())
+	Expect(containers).To(HaveLen(2))
+	testlog.Infof("deploying per-container pod on %s runtimeClass %s annotations %v containers %s=%s %s=%s",
+		node.Name, runtimeClass, annotations, containers[0].name, containers[0].cpus, containers[1].name, containers[1].cpus)
+	baselineDisabled, err := disabledCPUSet(ctx, node)
+	Expect(err).ToNot(HaveOccurred())
+	baselineAffinity, err := nodes.GetDefaultSmpAffinitySet(ctx, node)
+	Expect(err).ToNot(HaveOccurred())
+	testlog.Infof("baseline on %s: load-balance-disabled %s, default_smp_affinity %s", node.Name, baselineDisabled.String(), baselineAffinity.String())
+	pod := newPerContainerTestPod(testutils.NamespaceTesting, runtimeClass, node.Name, annotations, containers...)
+	Expect(testclient.DataPlaneClient.Create(ctx, pod)).To(Succeed())
+	testlog.Infof("created pod %s/%s pinned to %s", pod.Namespace, pod.Name, node.Name)
+	DeferCleanup(func() {
+		// The spec context is canceled before cleanup runs.
+		restorePerContainerNodeState(context.Background(), node, pod, cpusA.Union(cpusB), baselineDisabled, baselineAffinity)
+	})
+
+	pod, err = pods.WaitForCondition(ctx, client.ObjectKeyFromObject(pod), corev1.PodReady, corev1.ConditionTrue, 5*time.Minute)
+	logEventsForPod(pod)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(pod.Spec.NodeName).To(Equal(node.Name))
+	Eventually(func() error {
+		var err error
+		cpusA, err = getPodCpusetConfiguration(ctx, pod, containers[0].name, getter)
+		if err != nil {
+			return err
+		}
+		cpusB, err = getPodCpusetConfiguration(ctx, pod, containers[1].name, getter)
+		if err != nil {
+			return err
+		}
+		if !cpusA.IsEmpty() && !cpusB.IsEmpty() {
+			return nil
+		}
+		testlog.Infof("waiting for cpusets: %s=%s %s=%s", containers[0].name, cpusA.String(), containers[1].name, cpusB.String())
+		return fmt.Errorf("container cpusets are not published yet")
+	}).WithTimeout(cpuManagerReconcileTimeout).WithPolling(cpuManagerReconcilePoll).Should(Succeed())
+	testlog.Infof("assigned cpus %s=%s %s=%s", containers[0].name, cpusA.String(), containers[1].name, cpusB.String())
+	return cpusA, cpusB
+}
+
+// restorePerContainerNodeState deletes the pod and polls until its CPUs are back
+// in scheduling domains and their default_smp_affinity membership matches the
+// snapshot taken before the pod was created.
+func restorePerContainerNodeState(ctx context.Context, node *corev1.Node, pod *corev1.Pod, released, baselineDisabled, baselineAffinity cpuset.CPUSet) {
+	GinkgoHelper()
+	testlog.Infof("deleting pod %s/%s and waiting for cpu-manager to release %s", pod.Namespace, pod.Name, released.String())
+	Expect(pods.DeleteAndSync(ctx, testclient.DataPlaneClient, pod)).To(Succeed())
+	Eventually(func() error {
+		return nodeStateRestored(ctx, node, released, baselineDisabled, baselineAffinity)
+	}).WithTimeout(cpuManagerReconcileTimeout).WithPolling(cpuManagerReconcilePoll).Should(Succeed())
+}
+
+// nodeStateRestored reports whether released CPUs are load-balanced again and
+// their IRQ affinity membership matches baselineAffinity. When the cpusets were
+// never recorded, it waits until the disabled set is back within baselineDisabled.
+func nodeStateRestored(ctx context.Context, node *corev1.Node, released, baselineDisabled, baselineAffinity cpuset.CPUSet) error {
+	disabled, err := disabledCPUSet(ctx, node)
+	if err != nil {
+		return err
+	}
+	watched := released
+	if watched.IsEmpty() {
+		testlog.Infof("container cpusets were not recorded; comparing disabled set %s with baseline %s", disabled.String(), baselineDisabled.String())
+		watched = disabled.Difference(baselineDisabled)
+	}
+	stillDisabled := watched.Intersection(disabled)
+	if !stillDisabled.IsEmpty() {
+		testlog.Infof("cpus still absent from scheduling domains after pod delete: %s", stillDisabled.String())
+		return fmt.Errorf("cpus %s still have load balancing disabled", stillDisabled.String())
+	}
+
+	affinity, err := nodes.GetDefaultSmpAffinitySet(ctx, node)
+	if err != nil {
+		return err
+	}
+	for _, cpuID := range released.List() {
+		if baselineAffinity.Contains(cpuID) == affinity.Contains(cpuID) {
+			continue
+		}
+		testlog.Infof("cpu %d default_smp_affinity membership is %t, baseline is %t (mask %s)", cpuID, affinity.Contains(cpuID), baselineAffinity.Contains(cpuID), affinity.String())
+		return fmt.Errorf("cpu %d default_smp_affinity membership is %t, baseline is %t", cpuID, affinity.Contains(cpuID), baselineAffinity.Contains(cpuID))
+	}
+	return nil
 }
